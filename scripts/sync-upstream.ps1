@@ -63,43 +63,72 @@ if ([string]::IsNullOrWhiteSpace($currentBranch)) {
     throw "Detached HEAD is not supported by this sync script"
 }
 
-$remoteUrl = (Get-GitOutput @("remote", "get-url", $Upstream) | Select-Object -First 1)
+if ($Upstream.StartsWith("-") -or @(Get-GitOutput @("remote")) -cnotcontains $Upstream) {
+    throw "Select a configured upstream remote."
+}
+if ([string]::IsNullOrWhiteSpace($Branch) -or $Branch.StartsWith("-")) {
+    throw "Invalid upstream branch."
+}
+$null = Get-GitOutput @("check-ref-format", "refs/heads/$Branch")
 Write-Step "Repo: $Repo"
 Write-Step "Current branch: $currentBranch"
-Write-Step "Merging $Upstream/$Branch from $remoteUrl"
+Write-Step "Merging $Upstream/$Branch"
 
-$status = @(Get-GitOutput @("status", "--porcelain"))
-$needsStash = $status.Count -gt 0
-$stashCreated = $false
-$stashMessage = "fork-sync-$Branch-$(Get-Date -Format yyyyMMddHHmmss)"
+function Test-LocalChanges {
+    return @(Get-GitOutput @("status", "--porcelain")).Count -gt 0
+}
 
-if ($needsStash) {
-    if ($NoStash) {
-        throw "Working tree has local changes. Commit them or rerun without -NoStash."
-    }
+if ($NoStash -and (Test-LocalChanges)) {
+    throw "Working tree has local changes. Commit them or rerun without -NoStash."
+}
+
+# A failed fetch must never hide local edits. Pin the fetched commit even
+# when the remote's fetch refspec does not maintain a tracking branch.
+Write-Step "Fetching upstream"
+Invoke-Git @("fetch", $Upstream, $Branch)
+$target = "$Upstream/$Branch"
+if (-not $DryRun) {
+    $target = Get-GitOutput @("rev-parse", "--verify", "FETCH_HEAD^{commit}")
+}
+if ((Get-GitOutput @("branch", "--show-current")) -cne $currentBranch) {
+    throw "Current branch changed during fetch. Stopping before merge."
+}
+
+$stashId = $null
+$marker = "fork-sync-$([guid]::NewGuid().ToString('N'))"
+if (Test-LocalChanges) {
+    if ($NoStash) { throw "Working tree changed during fetch." }
     Write-Step "Stashing local changes"
-    Invoke-Git @("stash", "push", "--include-untracked", "-m", $stashMessage)
-    $stashCreated = $true
+    Invoke-Git @("stash", "push", "--include-untracked", "-m", $marker)
+    if ($DryRun) {
+        $stashId = "<sync-stash>"
+    } else {
+        $entry = Get-GitOutput @("stash", "list", "-1", "--format=%H %gs")
+        if ($entry -notmatch "^([0-9a-f]+) .+ $marker$" -or (Test-LocalChanges)) {
+            throw "Cannot verify a clean tree and our stash. Inspect git status and git stash list for $marker."
+        }
+        $stashId = $Matches[1]
+    }
 }
 
 try {
-    Write-Step "Fetching upstream"
-    Invoke-Git @("fetch", $Upstream, $Branch)
-
     Write-Step "Merging upstream branch"
-    Invoke-Git @("merge", "--no-edit", "$Upstream/$Branch")
-} catch {
-    Write-Error $_
-    Write-Host "Resolve the issue, then run git merge --continue or git merge --abort as appropriate."
-    if ($stashCreated) {
-        Write-Host "Your pre-sync changes are saved in git stash. Run git stash list to inspect them."
+    Invoke-Git @("merge", "--no-edit", $target)
+    if ($stashId) {
+        Write-Step "Restoring stashed local changes"
+        # Always use our immutable commit ID, never pop another session's stash.
+        Invoke-Git @("stash", "apply", "--index", $stashId)
+        if ($DryRun -or (Get-GitOutput @("stash", "list", "-1", "--format=%H")) -eq $stashId) {
+            Invoke-Git @("stash", "drop", "stash@{0}")
+        } else {
+            Write-Warning "Stash order changed. Restored edits and kept $marker in the stash list."
+        }
     }
-    exit 1
-}
-
-if ($stashCreated) {
-    Write-Step "Restoring stashed local changes"
-    Invoke-Git @("stash", "pop")
+} catch {
+    if ($stashId) {
+        Write-Warning "Inspect git status before continuing. Your pre-sync changes are saved as $marker ($stashId)."
+    }
+    throw
 }
 
 Write-Step "Sync complete"
